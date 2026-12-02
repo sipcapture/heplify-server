@@ -2,6 +2,8 @@ module github.com/sipcapture/heplify-server
 
 go 1.25.0
 
+toolchain go1.27.4
+
 require (
 	github.com/VictoriaMetrics/fastcache v1.5.7
 	github.com/antonmedv/expr v1.8.8
