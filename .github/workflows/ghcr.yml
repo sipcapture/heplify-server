@@ -15,7 +15,9 @@ env:
 jobs:
 
   build:
-    runs-on: ubuntu-latest
+    # ubuntu-latest is 26.04, whose sudo-rs ignores `sudo -E`.
+    # jirutka/setup-alpine@v1 needs that to pass INPUT_* into the chroot setup.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     strategy:
