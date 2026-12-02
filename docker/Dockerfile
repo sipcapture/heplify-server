@@ -1,6 +1,6 @@
 # should be run from root directory of heplify-server
 # sudo docker build --no-cache -t sipcapture/heplify-server -f docker/Dockerfile . 
-FROM golang:alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 RUN apk update && apk add --no-cache git build-base 
 RUN git clone https://luajit.org/git/luajit-2.0.git \
@@ -9,7 +9,7 @@ RUN git clone https://luajit.org/git/luajit-2.0.git \
  && make CCOPT="-static -fPIC" BUILDMODE="static" && make install
 COPY . /heplify-server
 WORKDIR /heplify-server/cmd/heplify-server
-RUN CGO_ENABLED=1 GOOS=linux go build -a --ldflags '-linkmode external -extldflags "-static -s -w"' -o heplify-server .
+RUN CGO_ENABLED=1 GOOS=linux GOTOOLCHAIN=local go build -a --ldflags '-linkmode external -extldflags "-static -s -w"' -o heplify-server .
 
 FROM alpine:latest
 

@@ -39,8 +39,37 @@ jobs:
           libpcap-dev 
           ca-certificates 
           git
-          go
           sudo
+
+    # Alpine's go package lagged on CVE-2026-111943 (GO-2026-6809):
+    # 1.60.10 shipped go1.26.9. Pin the official toolchain instead.
+    - name: Install Go 1.27.4
+      env:
+        GO_VERSION: "1.27.4"
+      run: |
+        set -eu
+        case "${{ matrix.arch }}" in
+          x86_64)
+            goarch=amd64
+            sum=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+            ;;
+          aarch64)
+            goarch=arm64
+            sum=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+            ;;
+          *)
+            echo "unsupported arch: ${{ matrix.arch }}" >&2
+            exit 1
+            ;;
+        esac
+        wget -O /tmp/go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-${goarch}.tar.gz"
+        echo "${sum}  /tmp/go.tgz" | sha256sum -c -
+        sudo rm -rf /usr/local/go
+        sudo tar -C /usr/local -xzf /tmp/go.tgz
+        sudo ln -sfn /usr/local/go/bin/go /usr/local/bin/go
+        sudo ln -sfn /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+        go version
+      shell: alpine.sh {0}
 
     - name: Install LuaJit 2.1 ${{ matrix.arch }}
       run: |
@@ -51,7 +80,7 @@ jobs:
       shell: alpine.sh {0}
       
     - name: Build ${{ matrix.arch }}
-      run: CGO_ENABLED=1 GOOS=linux go build -a --ldflags '-linkmode external -extldflags "-static -s -w"' -o heplify-server${{ matrix.arch == 'aarch64' && '-arm64' || '' }} ./cmd/heplify-server
+      run: GOTOOLCHAIN=local CGO_ENABLED=1 GOOS=linux go build -a --ldflags '-linkmode external -extldflags "-static -s -w"' -o heplify-server${{ matrix.arch == 'aarch64' && '-arm64' || '' }} ./cmd/heplify-server
       shell: alpine.sh {0}
 
     - name: Retrieve version
