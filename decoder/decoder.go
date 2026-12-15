@@ -89,11 +89,19 @@ type HEP struct {
 	CustomLokiLabels map[string]string
 }
 
-// DecodeHEP returns a parsed HEP message
-func DecodeHEP(packet []byte) (*HEP, error) {
-	hep := &HEP{}
-	err := hep.parse(packet)
-	if err != nil {
+// DecodeHEP returns a parsed HEP message. A panic in a parser (for example an
+// integer overflow on a crafted protobuf length) is turned into a decode error
+// so one malformed packet cannot take down the ingest worker that calls this:
+// the workers have a single recover outside their loop, so a panic here would
+// end the goroutine and, once every worker is gone, silently stop all capture.
+func DecodeHEP(packet []byte) (hep *HEP, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			hep, err = nil, fmt.Errorf("malformed packet of %d bytes: %v", len(packet), r)
+		}
+	}()
+	hep = &HEP{}
+	if err = hep.parse(packet); err != nil {
 		return nil, err
 	}
 	return hep, nil

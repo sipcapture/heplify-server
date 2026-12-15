@@ -8,6 +8,9 @@ import (
 )
 
 func (h *HEP) parseHEP(packet []byte) error {
+	if len(packet) < 6 {
+		return fmt.Errorf("HEP packet must be >= 6 byte long but is %d", len(packet))
+	}
 	length := binary.BigEndian.Uint16(packet[4:6])
 	if int(length) != len(packet) {
 		return fmt.Errorf("HEP packet length is %d but should be %d", len(packet), length)
@@ -107,6 +110,10 @@ func (h *HEP) parseHEP(packet []byte) error {
 }
 
 func (h *HEP) parseHEP2(packet []byte) error {
+	// HEPv1/v2 fixed header: version, length, family, protocol and two ports.
+	if len(packet) < 8 {
+		return fmt.Errorf("HEPv1/v2 packet must be >= 8 byte long but is %d", len(packet))
+	}
 
 	h.ProtoString = "sip"
 	h.ProtoType = 1
@@ -118,6 +125,18 @@ func (h *HEP) parseHEP2(packet []byte) error {
 	h.SrcPort = uint32(binary.BigEndian.Uint16(packet[4:6]))
 	h.DstPort = uint32(binary.BigEndian.Uint16(packet[6:8]))
 	totalLen := 8
+
+	addrLen := 4
+	if family == 10 {
+		addrLen = 16
+	}
+	headerLen := 8 + 2*addrLen
+	if h.Version == 2 {
+		headerLen += 10
+	}
+	if len(packet) < headerLen {
+		return fmt.Errorf("HEPv%d header is %d byte long but the packet is %d", h.Version, headerLen, len(packet))
+	}
 
 	if family == 10 {
 		h.SrcIP = net.IP(packet[8:24]).To16().String()
