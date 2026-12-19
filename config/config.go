@@ -1,6 +1,6 @@
 package config
 
-const Version = "heplify-server 1.60.11"
+const Version = "heplify-server 1.60.12"
 
 var Setting HeplifyServer
 
