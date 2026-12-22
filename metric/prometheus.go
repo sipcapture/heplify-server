@@ -67,7 +67,7 @@ func (p *Prometheus) setTargets(ips, names []string) error {
 	var cidrs []cidrTarget
 	for i := 0; i < len(names); i++ {
 		ip := ips[i]
-		name := names[i]
+		name := labelValue(names[i])
 		if strings.Contains(ip, "/") {
 			_, network, err := net.ParseCIDR(ip)
 			if err != nil {
@@ -102,125 +102,145 @@ func (p *Prometheus) matchTarget(ipStr string) (string, bool) {
 	return "", false
 }
 
+// labelValue makes s usable as a Prometheus label value: client_golang
+// panics on a label value that is not valid UTF-8.
+func labelValue(s string) string {
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
 func (p *Prometheus) expose(hCh chan *decoder.HEP) {
 	for pkt := range hCh {
-		packetsByType.WithLabelValues(pkt.NodeName, pkt.ProtoString).Inc()
-		packetsBySize.WithLabelValues(pkt.NodeName, pkt.ProtoString).Set(float64(len(pkt.Payload)))
+		p.exposeSafe(pkt)
+	}
+}
 
-		var srcTarget, dstTarget string
-		var srcHit, dstHit bool
-
-		if !p.TargetEmpty {
-			p.TargetConf.RLock()
-			srcTarget, srcHit = p.matchTarget(pkt.SrcIP)
-			dstTarget, dstHit = p.matchTarget(pkt.DstIP)
-			p.TargetConf.RUnlock()
+func (p *Prometheus) exposeSafe(pkt *decoder.HEP) {
+	defer func() {
+		if r := recover(); r != nil {
+			logp.Err("metric panic recovered: %v", r)
 		}
+	}()
+	p.exposePacket(pkt)
+}
 
-		if pkt.SIP != nil && pkt.ProtoType == 1 {
-			if !p.TargetEmpty {
-				if srcHit {
-					methodResponses.WithLabelValues(srcTarget, "src", pkt.NodeName, pkt.SIP.FirstMethod, pkt.SIP.CseqMethod).Inc()
+func (p *Prometheus) exposePacket(pkt *decoder.HEP) {
+	nodeName := labelValue(pkt.NodeName)
+	packetsByType.WithLabelValues(nodeName, pkt.ProtoString).Inc()
+	packetsBySize.WithLabelValues(nodeName, pkt.ProtoString).Set(float64(len(pkt.Payload)))
 
-					if pkt.SIP.ReasonVal != "" && strings.Contains(pkt.SIP.ReasonVal, "850") {
-						reasonCause.WithLabelValues(srcTarget, extractXR("cause=", pkt.SIP.ReasonVal), pkt.SIP.FirstMethod).Inc()
-					}
-				}
-				if dstHit {
-					methodResponses.WithLabelValues(dstTarget, "dst", pkt.NodeName, pkt.SIP.FirstMethod, pkt.SIP.CseqMethod).Inc()
-				}
-				if !srcHit && !dstHit {
-					methodResponses.WithLabelValues("unknown", "", pkt.NodeName, pkt.SIP.FirstMethod, pkt.SIP.CseqMethod).Inc()
-				}
-			}
+	var srcTarget, dstTarget string
+	var srcHit, dstHit bool
 
-			skip := false
-			if dstTarget == "" && srcTarget == "" && !p.TargetEmpty {
-				skip = true
-			}
+	if !p.TargetEmpty {
+		p.TargetConf.RLock()
+		srcTarget, srcHit = p.matchTarget(pkt.SrcIP)
+		dstTarget, dstHit = p.matchTarget(pkt.DstIP)
+		p.TargetConf.RUnlock()
+	}
 
-			callID := pkt.SID
-			for {
-				if strings.HasSuffix(callID, "_b2b-1") {
-					callID = callID[:len(callID)-6]
-					continue
-				}
-				break
-			}
-
-			if !skip && ((pkt.SIP.FirstMethod == invite && pkt.SIP.CseqMethod == invite) ||
-				(pkt.SIP.FirstMethod == register && pkt.SIP.CseqMethod == register)) {
-				ptn := pkt.Timestamp.UnixNano()
-				sid := []byte(callID)
-				buf := p.cache.Get(nil, sid)
-				if buf == nil || buf != nil && (uint64(ptn) < binary.BigEndian.Uint64(buf)) {
-					sk := []byte(pkt.SrcIP + callID)
-					tb := make([]byte, 8)
-
-					binary.BigEndian.PutUint64(tb, uint64(ptn))
-					p.cache.Set(sid, tb)
-					p.cache.Set(sk, tb)
-				}
-			}
-
-			if !skip && ((pkt.SIP.CseqMethod == invite || pkt.SIP.CseqMethod == register) &&
-				(pkt.SIP.FirstMethod == "180" ||
-					pkt.SIP.FirstMethod == "181" ||
-					pkt.SIP.FirstMethod == "182" ||
-					pkt.SIP.FirstMethod == "183" ||
-					pkt.SIP.FirstMethod == "200")) {
-				ptn := pkt.Timestamp.UnixNano()
-				did := []byte(pkt.DstIP + callID)
-				if buf := p.cache.Get(nil, did); buf != nil {
-					d := uint64(ptn) - binary.BigEndian.Uint64(buf)
-
-					if dstTarget == "" {
-						dstTarget = srcTarget
-					}
-
-					if pkt.SIP.CseqMethod == invite {
-						srd.WithLabelValues(dstTarget, pkt.NodeName).Set(float64(d))
-					} else {
-						rrd.WithLabelValues(dstTarget, pkt.NodeName).Set(float64(d))
-						p.cache.Del([]byte(callID))
-					}
-					p.cache.Del(did)
-				}
-			}
-
-			if p.TargetEmpty {
-				k := []byte(callID + pkt.SIP.FirstMethod + pkt.SIP.CseqMethod)
-				if p.cache.Has(k) {
-					continue
-				}
-				p.cache.Set(k, nil)
-				methodResponses.WithLabelValues(pkt.TargetName, "", pkt.NodeName, pkt.SIP.FirstMethod, pkt.SIP.CseqMethod).Inc()
+	if pkt.SIP != nil && pkt.ProtoType == 1 {
+		if !p.TargetEmpty {
+			if srcHit {
+				methodResponses.WithLabelValues(srcTarget, "src", nodeName, labelValue(pkt.SIP.FirstMethod), labelValue(pkt.SIP.CseqMethod)).Inc()
 
 				if pkt.SIP.ReasonVal != "" && strings.Contains(pkt.SIP.ReasonVal, "850") {
-					reasonCause.WithLabelValues(srcTarget, extractXR("cause=", pkt.SIP.ReasonVal), pkt.SIP.FirstMethod).Inc()
+					reasonCause.WithLabelValues(srcTarget, labelValue(extractXR("cause=", pkt.SIP.ReasonVal)), labelValue(pkt.SIP.FirstMethod)).Inc()
 				}
 			}
-
-			if pkt.SIP.RTPStatVal != "" {
-				p.dissectXRTPStats(srcTarget, pkt.SIP.RTPStatVal)
-			}
-
-		} else if pkt.ProtoType == 5 {
-			if srcHit {
-				p.dissectRTCPStats(srcTarget, "src", pkt.NodeName, []byte(pkt.Payload))
-			}
 			if dstHit {
-				p.dissectRTCPStats(dstTarget, "dst", pkt.NodeName, []byte(pkt.Payload))
+				methodResponses.WithLabelValues(dstTarget, "dst", nodeName, labelValue(pkt.SIP.FirstMethod), labelValue(pkt.SIP.CseqMethod)).Inc()
 			}
 			if !srcHit && !dstHit {
-				p.dissectRTCPStats("unknown", "", pkt.NodeName, []byte(pkt.Payload))
+				methodResponses.WithLabelValues("unknown", "", nodeName, labelValue(pkt.SIP.FirstMethod), labelValue(pkt.SIP.CseqMethod)).Inc()
 			}
-		} else if pkt.ProtoType == 34 {
-			p.dissectRTPStats(pkt.NodeName, []byte(pkt.Payload))
-		} else if pkt.ProtoType == 35 {
-			p.dissectRTCPXRStats(pkt.NodeName, pkt.Payload)
-		} else if pkt.ProtoType == 38 {
-			p.dissectHoraclifixStats([]byte(pkt.Payload))
 		}
+
+		skip := false
+		if dstTarget == "" && srcTarget == "" && !p.TargetEmpty {
+			skip = true
+		}
+
+		callID := pkt.SID
+		for {
+			if strings.HasSuffix(callID, "_b2b-1") {
+				callID = callID[:len(callID)-6]
+				continue
+			}
+			break
+		}
+
+		if !skip && ((pkt.SIP.FirstMethod == invite && pkt.SIP.CseqMethod == invite) ||
+			(pkt.SIP.FirstMethod == register && pkt.SIP.CseqMethod == register)) {
+			ptn := pkt.Timestamp.UnixNano()
+			sid := []byte(callID)
+			buf := p.cache.Get(nil, sid)
+			if buf == nil || buf != nil && (uint64(ptn) < binary.BigEndian.Uint64(buf)) {
+				sk := []byte(pkt.SrcIP + callID)
+				tb := make([]byte, 8)
+
+				binary.BigEndian.PutUint64(tb, uint64(ptn))
+				p.cache.Set(sid, tb)
+				p.cache.Set(sk, tb)
+			}
+		}
+
+		if !skip && ((pkt.SIP.CseqMethod == invite || pkt.SIP.CseqMethod == register) &&
+			(pkt.SIP.FirstMethod == "180" ||
+				pkt.SIP.FirstMethod == "181" ||
+				pkt.SIP.FirstMethod == "182" ||
+				pkt.SIP.FirstMethod == "183" ||
+				pkt.SIP.FirstMethod == "200")) {
+			ptn := pkt.Timestamp.UnixNano()
+			did := []byte(pkt.DstIP + callID)
+			if buf := p.cache.Get(nil, did); buf != nil {
+				d := uint64(ptn) - binary.BigEndian.Uint64(buf)
+
+				if dstTarget == "" {
+					dstTarget = srcTarget
+				}
+
+				if pkt.SIP.CseqMethod == invite {
+					srd.WithLabelValues(dstTarget, nodeName).Set(float64(d))
+				} else {
+					rrd.WithLabelValues(dstTarget, nodeName).Set(float64(d))
+					p.cache.Del([]byte(callID))
+				}
+				p.cache.Del(did)
+			}
+		}
+
+		if p.TargetEmpty {
+			k := []byte(callID + pkt.SIP.FirstMethod + pkt.SIP.CseqMethod)
+			if p.cache.Has(k) {
+				return
+			}
+			p.cache.Set(k, nil)
+			methodResponses.WithLabelValues(labelValue(pkt.TargetName), "", nodeName, labelValue(pkt.SIP.FirstMethod), labelValue(pkt.SIP.CseqMethod)).Inc()
+
+			if pkt.SIP.ReasonVal != "" && strings.Contains(pkt.SIP.ReasonVal, "850") {
+				reasonCause.WithLabelValues(srcTarget, labelValue(extractXR("cause=", pkt.SIP.ReasonVal)), labelValue(pkt.SIP.FirstMethod)).Inc()
+			}
+		}
+
+		if pkt.SIP.RTPStatVal != "" {
+			p.dissectXRTPStats(srcTarget, pkt.SIP.RTPStatVal)
+		}
+
+	} else if pkt.ProtoType == 5 {
+		if srcHit {
+			p.dissectRTCPStats(srcTarget, "src", nodeName, []byte(pkt.Payload))
+		}
+		if dstHit {
+			p.dissectRTCPStats(dstTarget, "dst", nodeName, []byte(pkt.Payload))
+		}
+		if !srcHit && !dstHit {
+			p.dissectRTCPStats("unknown", "", nodeName, []byte(pkt.Payload))
+		}
+	} else if pkt.ProtoType == 34 {
+		p.dissectRTPStats(nodeName, []byte(pkt.Payload))
+	} else if pkt.ProtoType == 35 {
+		p.dissectRTCPXRStats(nodeName, pkt.Payload)
+	} else if pkt.ProtoType == 38 {
+		p.dissectHoraclifixStats([]byte(pkt.Payload))
 	}
 }
