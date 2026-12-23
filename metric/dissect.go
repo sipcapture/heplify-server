@@ -171,16 +171,19 @@ func (p *Prometheus) dissectHoraclifixStats(data []byte) {
 				logp.Warn("could not decode sbcName %s from horaclifix report", string(sbcName))
 				return
 			}
+			sbcName = labelValue(sbcName)
 		case 1:
 			if incRealm, err = jsonparser.ParseString(value); err != nil {
 				logp.Warn("could not decode incRealm %s from horaclifix report", string(incRealm))
 				return
 			}
+			incRealm = labelValue(incRealm)
 		case 2:
 			if outRealm, err = jsonparser.ParseString(value); err != nil {
 				logp.Warn("could not decode outRealm %s from horaclifix report", string(outRealm))
 				return
 			}
+			outRealm = labelValue(outRealm)
 		case 3:
 			if incMos, err := jsonparser.ParseFloat(value); err == nil {
 				horaclifixRtpMOS.WithLabelValues(sbcName, "inc", incRealm, outRealm).Set(incMos / 100)
