@@ -200,9 +200,100 @@ func TestExposePacketCleanInvite(t *testing.T) {
 	}
 }
 
-// TestExposeSafeRecovers feeds a packet to an uninitialized handler: the nil
-// TargetConf panics inside exposePacket and exposeSafe must recover it.
-func TestExposeSafeRecovers(t *testing.T) {
-	p := &Prometheus{}
-	p.exposeSafe(lvSIPPacket("lv-recover", lvTargetIP))
+// TestExposePacketBadTargetName covers the script-set pkt.TargetName, which
+// reaches methodResponses only in the TargetEmpty branch.
+func TestExposePacketBadTargetName(t *testing.T) {
+	p := newLVPrometheus(t, true)
+	pkt := lvSIPPacket("lv-bad-target-name", lvTargetIP)
+	pkt.TargetName = "sbc\xffname"
+
+	labels := []string{"sbc\uFFFDname", "", "lvnode", "INVITE", "INVITE"}
+	before := methodCount(t, labels...)
+	p.exposePacket(pkt)
+	if got := methodCount(t, labels...); got != before+1 {
+		t.Fatalf("counter %v, want %v", got, before+1)
+	}
+	if pkt.TargetName != "sbc\xffname" {
+		t.Fatalf("packet was modified: %q", pkt.TargetName)
+	}
+}
+
+// TestSetTargetsBadName covers the sanitizing of configured target names in
+// setTargets: methodResponses and srd must use the sanitized name.
+func TestSetTargetsBadName(t *testing.T) {
+	p := &Prometheus{
+		TargetConf: new(sync.RWMutex),
+		cache:      fastcache.New(1024 * 1024),
+	}
+	if err := p.setTargets([]string{lvTargetIP}, []string{"lv\xfftarget"}); err != nil {
+		t.Fatal(err)
+	}
+
+	inv := lvSIPPacket("lv-bad-settargets", lvTargetIP)
+	labels := []string{"lv\uFFFDtarget", "src", "lvnode", "INVITE", "INVITE"}
+	before := methodCount(t, labels...)
+	p.exposePacket(inv)
+	if got := methodCount(t, labels...); got != before+1 {
+		t.Fatalf("counter %v, want %v", got, before+1)
+	}
+
+	// A 200 answer back to the target IP completes the SRD measurement.
+	resp := lvSIPPacket("lv-bad-settargets", "10.99.0.9")
+	resp.DstIP = lvTargetIP
+	resp.SIP.FirstMethod = "200"
+	resp.Timestamp = inv.Timestamp.Add(50 * time.Millisecond)
+	p.exposePacket(resp)
+
+	g, err := srd.GetMetricWithLabelValues("lv\uFFFDtarget", "lvnode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(g); got != float64(50*time.Millisecond) {
+		t.Fatalf("srd %v, want %v", got, float64(50*time.Millisecond))
+	}
+}
+
+// TestSetTargetsBadNameCIDR covers the cidrTarget.name path in setTargets.
+func TestSetTargetsBadNameCIDR(t *testing.T) {
+	p := &Prometheus{
+		TargetConf: new(sync.RWMutex),
+		cache:      fastcache.New(1024 * 1024),
+	}
+	if err := p.setTargets([]string{"10.99.0.0/24"}, []string{"cidr\xfftarget"}); err != nil {
+		t.Fatal(err)
+	}
+
+	pkt := lvSIPPacket("lv-bad-cidr", "10.99.0.5")
+	labels := []string{"cidr\uFFFDtarget", "src", "lvnode", "INVITE", "INVITE"}
+	before := methodCount(t, labels...)
+	p.exposePacket(pkt)
+	if got := methodCount(t, labels...); got != before+1 {
+		t.Fatalf("counter %v, want %v", got, before+1)
+	}
+}
+
+// TestExposeRecoversAndContinues feeds the expose loop a packet that panics
+// (nil TargetConf) followed by a second packet, and checks the second one is
+// still counted: one panic must not stop the loop.
+func TestExposeRecoversAndContinues(t *testing.T) {
+	p := &Prometheus{cache: fastcache.New(1024 * 1024)}
+	ch := make(chan *decoder.HEP, 2)
+	ch <- lvSIPPacket("lv-expose-panic", lvTargetIP)
+	ch <- &decoder.HEP{
+		ProtoType:   999,
+		ProtoString: "999",
+		NodeName:    "lvexposenode",
+		Timestamp:   time.Now(),
+	}
+	close(ch)
+
+	m, err := packetsByType.GetMetricWithLabelValues("lvexposenode", "999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(m)
+	p.expose(ch)
+	if got := testutil.ToFloat64(m); got != before+1 {
+		t.Fatalf("second packet not counted after panic: %v, want %v", got, before+1)
+	}
 }

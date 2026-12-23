@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/VictoriaMetrics/fastcache"
 	"github.com/negbie/logp"
@@ -109,18 +110,23 @@ func labelValue(s string) string {
 }
 
 func (p *Prometheus) expose(hCh chan *decoder.HEP) {
+	var lastErr time.Time
 	for pkt := range hCh {
-		p.exposeSafe(pkt)
+		if r := p.exposeSafe(pkt); r != nil {
+			if time.Since(lastErr) > 1e9 {
+				logp.Err("metric panic recovered: %v", r)
+			}
+			lastErr = time.Now()
+		}
 	}
 }
 
-func (p *Prometheus) exposeSafe(pkt *decoder.HEP) {
-	defer func() {
-		if r := recover(); r != nil {
-			logp.Err("metric panic recovered: %v", r)
-		}
-	}()
+// exposeSafe processes one packet and turns a panic into a return value, so
+// one bad packet cannot stop the expose loop.
+func (p *Prometheus) exposeSafe(pkt *decoder.HEP) (r any) {
+	defer func() { r = recover() }()
 	p.exposePacket(pkt)
+	return nil
 }
 
 func (p *Prometheus) exposePacket(pkt *decoder.HEP) {
