@@ -60,3 +60,14 @@ func recordDBInsertSuccess(driver string) {
 	dbLastSuccessUnix.WithLabelValues(driver).Set(float64(time.Now().Unix()))
 	dbUp.WithLabelValues(driver).Set(1)
 }
+
+var dbRowsDropped = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "heplify_db_rows_dropped_total",
+	Help: "Rows the database rejected and that were not stored",
+}, []string{"driver"})
+
+func recordDBRowsDropped(driver string, n int) {
+	if n > 0 {
+		dbRowsDropped.WithLabelValues(driver).Add(float64(n))
+	}
+}

@@ -284,56 +284,90 @@ func (p *Postgres) insert(hCh chan *decoder.HEP) {
 	}
 }
 
+// bulkInsert stores rows with one COPY. PostgreSQL rejects the whole COPY if
+// one row is not valid, so the text columns are made valid first and, if the
+// COPY still fails, the batch is split until only the rejected rows are left
+// out (GHSA-7v52-3ffc-h3g2).
 func (p *Postgres) bulkInsert(query string, rows []any) {
-	tx, err := p.db.Begin()
-	if err != nil || tx == nil {
-		logp.Err("%v", err)
-		recordDBInsertError("postgres")
+	sanitizePGRows(rows)
+
+	err := p.copyRows(query, rows)
+	if err == nil {
+		recordDBInsertSuccess("postgres")
+		logp.Debug("sql", "%s\n\n%v\n\n", query, rows)
 		return
+	}
+	logp.Err("%v", err)
+	recordDBInsertError("postgres")
+
+	n := len(rows) / pgRowCols
+	if n <= 1 || p.db.Ping() != nil {
+		recordDBRowsDropped("postgres", n)
+		logp.Err("postgres: dropped %d row(s)", n)
+		return
+	}
+
+	dropped := p.retrySplit(query, rows)
+	recordDBRowsDropped("postgres", dropped)
+	if dropped < n {
+		recordDBInsertSuccess("postgres")
+	}
+	if dropped > 0 {
+		logp.Err("postgres: batch rejected, stored %d of %d rows, dropped %d", n-dropped, n, dropped)
+	} else {
+		logp.Warn("postgres: batch rejected, all %d rows stored on retry", n)
+	}
+}
+
+// retrySplit stores rows, splitting them in halves on error, and returns the
+// number of rows that could not be stored.
+func (p *Postgres) retrySplit(query string, rows []any) int {
+	err := p.copyRows(query, rows)
+	if err == nil {
+		return 0
+	}
+	n := len(rows) / pgRowCols
+	if n <= 1 {
+		logp.Err("postgres: dropping row sid=%q: %v", rows[0], err)
+		return n
+	}
+	if p.db.Ping() != nil {
+		logp.Err("postgres: database unreachable during retry: %v", err)
+		return n
+	}
+	half := n / 2 * pgRowCols
+	return p.retrySplit(query, rows[:half]) + p.retrySplit(query, rows[half:])
+}
+
+// copyRows stores rows with one COPY in one transaction.
+func (p *Postgres) copyRows(query string, rows []any) error {
+	tx, err := p.db.Begin()
+	if err != nil {
+		return err
 	}
 
 	stmt, err := tx.Prepare(query)
 	if err != nil {
-		logp.Err("%v", err)
-		recordDBInsertError("postgres")
-		err := tx.Rollback()
-		if err != nil {
-			logp.Err("%v", err)
-		}
-		return
+		tx.Rollback()
+		return err
 	}
 
-	hadErr := false
-	for i := 0; i < len(rows); i = i + 5 {
-		_, err = stmt.Exec(rows[i], rows[i+1], rows[i+2], rows[i+3], rows[i+4])
-		if err != nil {
-			logp.Err("%v", err)
-			hadErr = true
-			continue
+	for i := 0; i+pgRowCols <= len(rows); i += pgRowCols {
+		if _, err = stmt.Exec(rows[i], rows[i+1], rows[i+2], rows[i+3], rows[i+4]); err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
 		}
 	}
 
-	_, err = stmt.Exec()
-	if err != nil {
-		logp.Err("%v", err)
-		hadErr = true
+	if _, err = stmt.Exec(); err != nil {
+		stmt.Close()
+		tx.Rollback()
+		return err
 	}
-	err = stmt.Close()
-	if err != nil {
-		logp.Err("%v", err)
-		hadErr = true
+	if err = stmt.Close(); err != nil {
+		tx.Rollback()
+		return err
 	}
-	err = tx.Commit()
-	if err != nil {
-		logp.Err("%v", err)
-		hadErr = true
-	}
-
-	if hadErr {
-		recordDBInsertError("postgres")
-	} else {
-		recordDBInsertSuccess("postgres")
-	}
-
-	logp.Debug("sql", "%s\n\n%v\n\n", query, rows)
+	return tx.Commit()
 }
