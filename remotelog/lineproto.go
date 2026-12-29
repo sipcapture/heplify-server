@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -101,20 +100,12 @@ func (l *Lineproto) start(hCh chan *decoder.HEP) {
 			pktMeta.Reset()
 
 			if pkt.ProtoString == "rtcp" {
-				var document map[string]any
-				err := json.Unmarshal([]byte(pkt.Payload), &document)
+				documentJson, err := rtcpWithCID(pkt.Payload, pkt.CID)
 				if err != nil {
 					logp.Err("Unable to decode rtcp json: %v", err)
 					pktMeta.WriteString(pkt.Payload)
 				} else {
-					document["cid"] = pkt.CID
-					documentJson, err := json.Marshal(document)
-					if err != nil {
-						logp.Err("Unable to re-generate rtcp json: %v", err)
-						pktMeta.WriteString(pkt.Payload)
-					} else {
-						pktMeta.Write(documentJson)
-					}
+					pktMeta.Write(documentJson)
 				}
 			} else {
 				pktMeta.WriteString(pkt.Payload)
